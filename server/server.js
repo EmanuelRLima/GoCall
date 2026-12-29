@@ -8,12 +8,14 @@ import multer from 'multer';
 import { S3Client } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { createReadStream, unlink } from 'fs';
+import { unlink as unlinkAsync } from 'fs/promises';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { montarServidoresIce, temTurn } from './ice.js';
 import { analisarMidia, avaliarGravacao, conferirDecodificacao, converterGravacao } from './midia.js';
 import { criarTelemetria, normalizarEventoDoCliente } from './telemetria.js';
 import { criarGravacoesEmPedacos, idDeGravacaoValido } from './pedacos.js';
+import { criarJuntadorDeGravacoes } from './juntar.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -572,6 +574,24 @@ function deveVincularGravacao(sala, duracaoS) {
   return true;
 }
 
+async function enviarAoS3(caminho, chave) {
+  const upload = new Upload({
+    client: s3Client,
+    params: {
+      Bucket: process.env.AWS_S3_BUCKET,
+      Key: chave,
+      Body: createReadStream(caminho),
+      ContentType: 'video/mp4'
+    }
+  });
+  const result = await upload.done();
+  const region = process.env.AWS_REGION || 'us-east-1';
+  const bucket = process.env.AWS_S3_BUCKET;
+  return result.Location || `https://${bucket}.s3.${region}.amazonaws.com/${chave}`;
+}
+
+const juntador = criarJuntadorDeGravacoes({ pasta: path.join(GRAVACAO_PASTA, '.salas') });
+
 // Transcodifica e envia ao S3 em background — não bloqueia a resposta ao navegador.
 // Devolve false quando o vídeo não chegou ao S3.
 async function processarGravacao(inputPath, outputPath, roomId, timestamp, estatisticas = {}, papel = null) {
@@ -610,30 +630,44 @@ async function processarGravacao(inputPath, outputPath, roomId, timestamp, estat
       evento('gravacao_sem_analise', 'aviso', { erro: erroAnalise.message, cliente: estatisticas });
     }
 
-    const fileName = `${process.env.S3_RECORDINGS_FOLDER || 'webrtc-recordings/'}${roomId}_${timestamp}.mp4`;
+    const pastaNoS3 = process.env.S3_RECORDINGS_FOLDER || 'webrtc-recordings/';
+    const fileName = `${pastaNoS3}${roomId}_${timestamp}.mp4`;
+    const s3Url = await enviarAoS3(outputPath, fileName);
 
-    const upload = new Upload({
-      client: s3Client,
-      params: {
-        Bucket: process.env.AWS_S3_BUCKET,
-        Key: fileName,
-        Body: createReadStream(outputPath),
-        ContentType: 'video/mp4'
+    // O trecho fica no S3 do jeito que veio; o vídeo do atendimento passa a
+    // ser a junção de todos os trechos da sala, quando há mais de um.
+    await juntador.emSerie(roomId, async () => {
+      let completa = null;
+      try {
+        completa = await juntador.guardarEJuntar(roomId, timestamp, outputPath);
+      } catch (erroAoJuntar) {
+        evento('gravacao_nao_juntada', 'aviso', { erro: erroAoJuntar.message });
+      }
+
+      if (completa) {
+        try {
+          const chave = `${pastaNoS3}${roomId}_${timestamp}_completa.mp4`;
+          const analise = await analisarMidia(completa.caminho).catch(() => ({}));
+          const duracao = analise.duracao || null;
+          const url = await enviarAoS3(completa.caminho, chave);
+          gravacaoMaisLongaPorSala.set(roomId, { duracao: duracao || duracaoS, em: Date.now() });
+          evento('gravacao_salva', 'info', { video_key: fileName, duracao: duracaoS, vinculada: false, juntada_em: chave });
+          evento('gravacao_juntada', 'info', { video_key: chave, trechos: completa.trechos, duracao, bytes: analise.bytes || null });
+          await notificarWebhook({ room: roomId, video_url: url, video_key: chave });
+          return;
+        } catch (erroDaJuncao) {
+          evento('gravacao_nao_juntada', 'aviso', { erro: erroDaJuncao.message });
+        } finally {
+          await unlinkAsync(completa.caminho).catch(() => {});
+        }
+      }
+
+      const vinculada = deveVincularGravacao(roomId, duracaoS);
+      evento('gravacao_salva', 'info', { video_key: fileName, duracao: duracaoS, vinculada });
+      if (vinculada) {
+        await notificarWebhook({ room: roomId, video_url: s3Url, video_key: fileName });
       }
     });
-
-    const result = await upload.done();
-
-    const region = process.env.AWS_REGION || 'us-east-1';
-    const bucket = process.env.AWS_S3_BUCKET;
-    const s3Url = result.Location ||
-      `https://${bucket}.s3.${region}.amazonaws.com/${fileName}`;
-
-    const vinculada = deveVincularGravacao(roomId, duracaoS);
-    evento('gravacao_salva', 'info', { video_key: fileName, duracao: duracaoS, vinculada });
-    if (vinculada) {
-      await notificarWebhook({ room: roomId, video_url: s3Url, video_key: fileName });
-    }
     return true;
   } catch (error) {
     console.error(`Erro ao processar gravação da sala ${roomId}:`, error);

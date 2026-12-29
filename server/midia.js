@@ -26,7 +26,7 @@ function rodar(binario, argumentos, timeout = 120000) {
   });
 }
 
-function rodarFfmpeg(argumentos) {
+export function rodarFfmpeg(argumentos) {
   // Sem timeout: recodificar uma chamada longa leva minutos.
   return rodar(ffmpegInstaller.path, ['-hide_banner', '-v', 'error', '-y', ...argumentos], 0);
 }
