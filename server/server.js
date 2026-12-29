@@ -583,7 +583,7 @@ async function processarGravacao(inputPath, outputPath, roomId, timestamp, estat
 
   try {
     const conversao = await converterGravacao(inputPath, outputPath);
-    if (conversao.reempacotada || conversao.recodificada) {
+    if (conversao.reempacotada || conversao.recodificada || conversao.fragmento_final_vazio) {
       // Gravou, mas o navegador entregou um vídeo que precisou de conserto.
       // Quase sempre é navegador desatualizado: vale avisar quem gravou.
       evento('gravacao_consertada', 'aviso', { ...conversao, cliente: estatisticas });
