@@ -12,7 +12,7 @@ import ffprobeInstaller from '@ffprobe-installer/ffprobe';
 import ffmpeg from 'fluent-ffmpeg';
 import { montarServidoresIce, temTurn } from './ice.js';
 import {
-  analisarMidia, avaliarGravacao, comecaComCodigoDeInicio, conferirDecodificacao, converterGravacao,
+  analisarMidia, avaliarGravacao, comecaComCodigoDeInicio, conferirDecodificacao, converterGravacao, cortarFragmentoFinalVazio,
   h264ComCodigoDeInicio, resumirSaidaDoFfprobe
 } from './midia.js';
 import { criarTelemetria, normalizarEventoDoCliente } from './telemetria.js';
@@ -206,6 +206,74 @@ test('MP4 do Chrome 126 (H.264 com código de início) é consertado sem recodif
     assert.equal(await h264ComCodigoDeInicio(saida), false);
   } finally {
     for (const arquivo of [bom, quebrado, saida, `${saida}.ts`]) await unlink(arquivo).catch(() => {});
+  }
+});
+
+// Monta caixas de MP4 à mão, para imitar o fim que o Chrome às vezes grava.
+const caixaMp4 = (tipo, ...corpo) => {
+  const conteudo = Buffer.concat(corpo);
+  const cabecalho = Buffer.alloc(8);
+  cabecalho.writeUInt32BE(8 + conteudo.length);
+  cabecalho.write(tipo, 4, 'latin1');
+  return Buffer.concat([cabecalho, conteudo]);
+};
+const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
+const u64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(n)); return b; };
+
+// Fragmento final como o da gravação de 48 min perdida em 18/12/2026: a faixa
+// de vídeo com trun de zero amostras e o tfdt de volta a zero.
+const FRAGMENTO_FINAL_VAZIO = Buffer.concat([
+  caixaMp4('moof',
+    caixaMp4('mfhd', u32(0), u32(9999)),
+    caixaMp4('traf',
+      caixaMp4('tfhd', u32(0x020000), u32(1)),
+      caixaMp4('tfdt', u32(0x01000000), u64(0)),
+      caixaMp4('trun', u32(0x000001), u32(0), u32(0)))),
+  caixaMp4('mdat', Buffer.alloc(16)),
+]);
+
+const MP4_FRAGMENTADO = [
+  '-t', '3', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '15', '-c:a', 'aac',
+  '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4'
+];
+
+test('fragmento final sem amostras de vídeo é cortado e a gravação converte', async () => {
+  const bom = path.join(tmpdir(), `${randomUUID()}.mp4`);
+  const quebrado = path.join(tmpdir(), `${randomUUID()}.mp4`);
+  const saida = path.join(tmpdir(), `${randomUUID()}.mp4`);
+  try {
+    await gerar(H264_COM_OPUS, bom, MP4_FRAGMENTADO);
+    const original = await readFile(bom);
+    await writeFile(quebrado, Buffer.concat([original, FRAGMENTO_FINAL_VAZIO]));
+
+    // O defeito: o ffmpeg desta instalação não abre o arquivo.
+    await assert.rejects(
+      executar(ffmpegInstaller.path, ['-hide_banner', '-v', 'error', '-y', '-i', quebrado, '-c', 'copy', saida]),
+      /error reading header|Invalid data|Operation not permitted/
+    );
+
+    const conversao = await converterGravacao(quebrado, saida);
+    assert.equal(conversao.fragmento_final_vazio, FRAGMENTO_FINAL_VAZIO.length);
+    assert.equal(conversao.recodificada, false);
+    assert.deepEqual(await readFile(quebrado), original);
+
+    const decodificacao = await conferirDecodificacao(saida);
+    assert.equal(decodificacao.erros, 0);
+    assert.ok(decodificacao.quadros >= 85, `quadros: ${decodificacao.quadros}`);
+  } finally {
+    for (const arquivo of [bom, quebrado, saida, `${saida}.ts`]) await unlink(arquivo).catch(() => {});
+  }
+});
+
+test('MP4 fragmentado saudável não perde nada no corte', async () => {
+  const bom = path.join(tmpdir(), `${randomUUID()}.mp4`);
+  try {
+    await gerar(H264_COM_OPUS, bom, MP4_FRAGMENTADO);
+    const antes = await readFile(bom);
+    assert.equal(await cortarFragmentoFinalVazio(bom), 0);
+    assert.deepEqual(await readFile(bom), antes);
+  } finally {
+    await unlink(bom).catch(() => {});
   }
 });
 

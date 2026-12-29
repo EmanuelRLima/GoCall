@@ -1,5 +1,5 @@
 import { execFile } from 'child_process';
-import { unlink } from 'fs/promises';
+import { open, unlink } from 'fs/promises';
 import ffmpegInstaller from '@ffmpeg-installer/ffmpeg';
 import ffprobeInstaller from '@ffprobe-installer/ffprobe';
 
@@ -26,7 +26,7 @@ function rodar(binario, argumentos, timeout = 120000) {
   });
 }
 
-function rodarFfmpeg(argumentos) {
+export function rodarFfmpeg(argumentos) {
   // Sem timeout: recodificar uma chamada longa leva minutos.
   return rodar(ffmpegInstaller.path, ['-hide_banner', '-v', 'error', '-y', ...argumentos], 0);
 }
@@ -169,11 +169,102 @@ export async function h264ComCodigoDeInicio(caminho) {
   return Boolean(faixa && faixa.codec_name === 'h264' && pacote && comecaComCodigoDeInicio(pacote.data));
 }
 
+const CAIXAS_COM_FILHAS = new Set(['moof', 'traf']);
+
+// Lê o cabeçalho de cada caixa de um trecho de MP4 (tipo, início e tamanho),
+// sem descer nas filhas.
+function caixasDoTrecho(buffer, inicio = 0, fim = buffer.length) {
+  const caixas = [];
+  let pos = inicio;
+  while (pos + 8 <= fim) {
+    let tamanho = buffer.readUInt32BE(pos);
+    const tipo = buffer.toString('latin1', pos + 4, pos + 8);
+    let cabecalho = 8;
+    if (tamanho === 1) {
+      if (pos + 16 > fim) break;
+      tamanho = Number(buffer.readBigUInt64BE(pos + 8));
+      cabecalho = 16;
+    } else if (tamanho === 0) {
+      tamanho = fim - pos;
+    }
+    if (tamanho < cabecalho) break;
+    caixas.push({ tipo, inicio: pos, cabecalho, tamanho });
+    pos += tamanho;
+  }
+  return caixas;
+}
+
+// Quantas amostras cada trun do moof declara.
+function amostrasDosTruns(moof) {
+  const contagens = [];
+  const descer = (inicio, fim) => {
+    for (const caixa of caixasDoTrecho(moof, inicio, fim)) {
+      const corpo = caixa.inicio + caixa.cabecalho;
+      if (caixa.tipo === 'trun' && corpo + 8 <= moof.length) {
+        contagens.push(moof.readUInt32BE(corpo + 4));
+      } else if (CAIXAS_COM_FILHAS.has(caixa.tipo)) {
+        descer(corpo, Math.min(caixa.inicio + caixa.tamanho, moof.length));
+      }
+    }
+  };
+  descer(0, moof.length);
+  return contagens;
+}
+
+/**
+ * Ao parar, o MediaRecorder do Chrome às vezes fecha a gravação com um
+ * fragmento cuja faixa de vídeo não tem amostra nenhuma e volta o tempo para
+ * zero. Players e ffprobe novos ignoram; o ffmpeg desta instalação (2018) não
+ * consegue nem abrir o arquivo ("error reading header"), e a chamada inteira
+ * ficava sem vídeo — aconteceu com uma de 48 min. O fragmento tem menos de um
+ * segundo de áudio: tirá-lo é o que salva o resto.
+ *
+ * Corta o arquivo no lugar. Devolve quantos bytes saíram (0 se não mexeu).
+ */
+export async function cortarFragmentoFinalVazio(caminho) {
+  const arquivo = await open(caminho, 'r+');
+  try {
+    const { size } = await arquivo.stat();
+    const cabecalho = Buffer.alloc(16);
+    const moofs = [];
+    let pos = 0;
+
+    while (pos + 8 <= size) {
+      await arquivo.read(cabecalho, 0, 16, pos);
+      let tamanho = cabecalho.readUInt32BE(0);
+      const tipo = cabecalho.toString('latin1', 4, 8);
+      if (tamanho === 1) tamanho = Number(cabecalho.readBigUInt64BE(8));
+      else if (tamanho === 0) tamanho = size - pos;
+      if (tamanho < 8) break;
+      if (tipo === 'moof') moofs.push({ inicio: pos, tamanho });
+      pos += tamanho;
+    }
+
+    // Arquivo de um fragmento só não tem o que salvar cortando.
+    if (moofs.length < 2) return 0;
+
+    const ultimo = moofs[moofs.length - 1];
+    if (ultimo.tamanho > 1024 * 1024) return 0;
+    const moof = Buffer.alloc(Math.min(ultimo.tamanho, size - ultimo.inicio));
+    await arquivo.read(moof, 0, moof.length, ultimo.inicio);
+
+    const contagens = amostrasDosTruns(moof.subarray(8));
+    if (!contagens.includes(0)) return 0;
+
+    await arquivo.truncate(ultimo.inicio);
+    return size - ultimo.inicio;
+  } finally {
+    await arquivo.close();
+  }
+}
+
 /**
  * Converte o que o navegador gravou no MP4 que fica como registro. O vídeo é
  * copiado sem recodificar sempre que dá; o áudio vira AAC.
  */
 export async function converterGravacao(entrada, saida) {
+  const bytesDoFragmentoVazio = await cortarFragmentoFinalVazio(entrada).catch(() => 0);
+  const consertoDoFim = bytesDoFragmentoVazio > 0 ? { fragmento_final_vazio: bytesDoFragmentoVazio } : {};
   const codigoDeInicio = await h264ComCodigoDeInicio(entrada).catch(() => false);
   const intermediario = codigoDeInicio ? `${saida}.ts` : null;
   let origem = entrada;
@@ -189,7 +280,7 @@ export async function converterGravacao(entrada, saida) {
 
     try {
       await rodarFfmpeg(['-i', origem, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', saida]);
-      return { reempacotada: codigoDeInicio, recodificada: false };
+      return { reempacotada: codigoDeInicio, recodificada: false, ...consertoDoFim };
     } catch (erroNaCopia) {
       // O MP4 não aceita todo vídeo que um navegador grava (o VP8 do Firefox,
       // por exemplo). Recodificar custa CPU, mas perder a gravação inteira
@@ -204,7 +295,7 @@ export async function converterGravacao(entrada, saida) {
         '-movflags', '+faststart',
         saida,
       ]);
-      return { reempacotada: codigoDeInicio, recodificada: true, erro_na_copia: erroNaCopia.message.slice(0, 300) };
+      return { reempacotada: codigoDeInicio, recodificada: true, erro_na_copia: erroNaCopia.message.slice(0, 300), ...consertoDoFim };
     }
   } finally {
     if (intermediario) await unlink(intermediario).catch(() => {});
