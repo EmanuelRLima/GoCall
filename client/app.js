@@ -86,6 +86,11 @@ let salaParaVoltar = null;
 
 let relogioMonitor = null;
 let relogioSozinho = null;
+// Transferência de intérprete: o iLibras avisa quem assumiu a chamada, e a
+// gravação dele começa com uma tela mostrando a troca. Ela marca, no vídeo
+// juntado, o ponto em que a gravação do anterior acaba e a deste começa.
+let cartaoDaTransferencia = null;
+const DURACAO_CARTAO_TRANSFERENCIA_MS = 3000;
 let entrouNaSalaEm = null;
 let sozinhoDesde = null;
 let avisouSozinho = false;
@@ -1499,8 +1504,65 @@ function desligarAudioDaGravacao(peerId) {
   fontesDeAudioDaGravacao.delete(peerId);
 }
 
+// Os 3 segundos contam do primeiro quadro gravado depois do aviso, não do
+// aviso: ele chega quando a página carrega, antes de a gravação começar.
+function desenharCartaoDaTransferencia() {
+  const cartao = cartaoDaTransferencia;
+  if (!cartao) return false;
+
+  const agora = Date.now();
+  if (!cartao.ate) {
+    cartao.ate = agora + DURACAO_CARTAO_TRANSFERENCIA_MS;
+    registrarEvento('gravacao_marcou_transferencia', 'info', {
+      de: cartao.de || null, para: cartao.para || null
+    });
+  }
+  if (agora >= cartao.ate) {
+    cartaoDaTransferencia = null;
+    return false;
+  }
+
+  const ctx = recordingContext;
+  const largura = recordingCanvas.width;
+  const altura = recordingCanvas.height;
+  const meio = largura / 2;
+
+  ctx.save();
+  ctx.fillStyle = '#1a1a2e';
+  ctx.fillRect(0, 0, largura, altura);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.fillStyle = '#fbbf24';
+  ctx.font = 'bold 30px Arial';
+  ctx.fillText('TRANSFERÊNCIA DE INTÉRPRETE', meio, altura / 2 - 110);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '40px Arial';
+  const de = cartao.de || 'Intérprete anterior';
+  const para = cartao.para || 'novo intérprete';
+  ctx.fillText(`${de}  →  ${para}`, meio, altura / 2 - 20, largura - 80);
+
+  ctx.fillStyle = '#d1d5db';
+  ctx.font = '26px Arial';
+  const horarios = [
+    cartao.saiu_em ? `${de} saiu às ${cartao.saiu_em}` : '',
+    cartao.assumiu_em ? `${para} assumiu às ${cartao.assumiu_em}` : ''
+  ].filter(Boolean).join('   ·   ');
+  if (horarios) ctx.fillText(horarios, meio, altura / 2 + 60, largura - 80);
+  ctx.restore();
+
+  if (estatisticasDaGravacao) {
+    // A tela é imagem de propósito: não pode contar como gravação sem vídeo.
+    estatisticasDaGravacao.quadros_desenhados++;
+    estatisticasDaGravacao.quadros_com_video++;
+  }
+  return true;
+}
+
 function desenharQuadroDaGravacao() {
   if (!isRecording || !recordingContext) return;
+  if (desenharCartaoDaTransferencia()) return;
 
   recordingContext.fillStyle = '#1a1a2e';
   recordingContext.fillRect(0, 0, recordingCanvas.width, recordingCanvas.height);
@@ -2016,6 +2078,15 @@ window.addEventListener('message', (evento) => {
   if (tipo === 'ilibras-encerrar-chamada') {
     salaEncerrada = true;
     hangup('encerrado_pelo_interprete', { encerrarSala: true });
+  } else if (tipo === 'ilibras-transferencia') {
+    const texto = (valor) => String(valor || '').slice(0, 80);
+    cartaoDaTransferencia = {
+      de: texto(evento.data.de),
+      para: texto(evento.data.para),
+      saiu_em: texto(evento.data.saiu_em),
+      assumiu_em: texto(evento.data.assumiu_em),
+      ate: null
+    };
   } else if (tipo === 'ilibras-sair-da-chamada') {
     // "Remover Intérprete": o iLibras desmontava a chamada sem avisar e a
     // gravação até ali se perdia. Agora ela é finalizada e enviada, e a
